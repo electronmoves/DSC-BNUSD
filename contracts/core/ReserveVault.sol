@@ -6,11 +6,14 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 
 /**
  * @title ReserveVault
- * @notice Immutable multi-collateral vault backing BNUSD.
+ * @notice Permanently immutable multi-collateral vault backing BNUSD.
  *         Core guarantees:
  *           - ZERO admin withdraw(), sweep(), or seize() on protected collaterals.
- *           - isProtectedCollateral[token] latches true irrevocably upon registration.
- *           - accountingReserve[token] isolates protocol backing from unsolicited donations.
+ *           - ZERO governance engine-migration backdoor: mintRedeem is permanently bound once
+ *             at deployment and can NEVER be replaced by any founder, multisig, or timelock.
+ *           - effectiveReserve(token) reconciles accountingReserve against actual on-chain
+ *             IERC20(token).balanceOf(address(this)) (min of accounted vs actual available),
+ *             preventing both donation inflation AND stale over-valuation.
  *           - releaseOrEarmark() isolates issuer-blacklisted tokens into frozenClaims so
  *             redeemBasket() never bricks healthy collateral exits.
  *           - _safeTransferOut() enforces explicit onlySelf (M1 Advisory #1).
@@ -18,12 +21,8 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 contract ReserveVault {
     using SafeERC20 for IERC20;
 
-    uint256 public constant MIN_MIGRATION_DELAY = 7 days;
-
-    address public immutable timelock;
+    address public immutable initializer;
     address public mintRedeem;
-    address public pendingMintRedeem;
-    uint256 public mintRedeemEffectiveAt;
 
     mapping(address => bool) public isProtectedCollateral;
     mapping(address => uint256) public accountingReserve;
@@ -31,7 +30,7 @@ contract ReserveVault {
     mapping(address => uint256) public totalFrozenClaims;
 
     error OnlyMintRedeem(address caller);
-    error OnlyTimelock(address caller);
+    error OnlyInitializer(address caller);
     error OnlySelf(address caller);
     error ZeroAddress();
     error AlreadyInitialized();
@@ -39,25 +38,16 @@ contract ReserveVault {
     error InsufficientAccountingReserve(address token, uint256 requested, uint256 available);
     error BackingShortfall(address token, uint256 expected, uint256 actual);
     error NoFrozenClaim(address user, address token);
-    error NoPendingMigration();
-    error MigrationDelayNotElapsed(uint256 effectiveAt);
 
-    event MintRedeemInitialized(address indexed mintRedeem);
+    event MintRedeemPermanentlyBound(address indexed mintRedeem);
     event CollateralRegistered(address indexed token);
     event CollateralDeposited(address indexed token, uint256 amount, uint256 newAccountingReserve);
     event CollateralReleased(address indexed token, address indexed recipient, uint256 amount);
     event FrozenClaimRecorded(address indexed recipient, address indexed token, uint256 amount);
     event FrozenClaimReleased(address indexed user, address indexed cleanTo, address indexed token, uint256 amount);
-    event MintRedeemMigrationScheduled(address indexed nextMintRedeem, uint256 effectiveAt);
-    event MintRedeemMigrationExecuted(address indexed previousMintRedeem, address indexed newMintRedeem);
 
     modifier onlyMintRedeem() {
         if (msg.sender != mintRedeem) revert OnlyMintRedeem(msg.sender);
-        _;
-    }
-
-    modifier onlyTimelock() {
-        if (msg.sender != timelock) revert OnlyTimelock(msg.sender);
         _;
     }
 
@@ -67,16 +57,20 @@ contract ReserveVault {
         _;
     }
 
-    constructor(address timelock_) {
-        if (timelock_ == address(0)) revert ZeroAddress();
-        timelock = timelock_;
+    constructor() {
+        initializer = msg.sender;
     }
 
-    function initializeMintRedeem(address initialMintRedeem) external onlyTimelock {
+    /**
+     * @notice One-time permanent binding to the MintRedeem engine during deployment.
+     *         Cannot be called more than once; mintRedeem can NEVER be replaced afterward.
+     */
+    function initializeMintRedeem(address initialMintRedeem) external {
+        if (msg.sender != initializer) revert OnlyInitializer(msg.sender);
         if (mintRedeem != address(0)) revert AlreadyInitialized();
         if (initialMintRedeem == address(0)) revert ZeroAddress();
         mintRedeem = initialMintRedeem;
-        emit MintRedeemInitialized(initialMintRedeem);
+        emit MintRedeemPermanentlyBound(initialMintRedeem);
     }
 
     function registerCollateral(address token) external onlyMintRedeem {
@@ -100,9 +94,11 @@ contract ReserveVault {
 
     function release(address token, address recipient, uint256 amount) external onlyMintRedeem {
         if (!isProtectedCollateral[token]) revert UnregisteredCollateral(token);
-        uint256 avail = accountingReserve[token];
+        uint256 avail = effectiveReserve(token);
         if (amount > avail) revert InsufficientAccountingReserve(token, amount, avail);
-        accountingReserve[token] = avail - amount;
+        accountingReserve[token] = accountingReserve[token] >= amount
+            ? accountingReserve[token] - amount
+            : 0;
         IERC20(token).safeTransfer(recipient, amount);
         emit CollateralReleased(token, recipient, amount);
     }
@@ -118,9 +114,11 @@ contract ReserveVault {
         uint256 amount
     ) external onlyMintRedeem returns (uint256 transferred, uint256 earmarked) {
         if (!isProtectedCollateral[token]) revert UnregisteredCollateral(token);
-        uint256 avail = accountingReserve[token];
+        uint256 avail = effectiveReserve(token);
         if (amount > avail) revert InsufficientAccountingReserve(token, amount, avail);
-        accountingReserve[token] = avail - amount;
+        accountingReserve[token] = accountingReserve[token] >= amount
+            ? accountingReserve[token] - amount
+            : 0;
 
         if (amount == 0) return (0, 0);
 
@@ -161,22 +159,33 @@ contract ReserveVault {
     }
 
     /**
+     * @notice Conservative reserve reconciliation: min(accountingReserve, actualBalance - totalFrozenClaims).
+     *         Prevents both unsolicited donation inflation AND stale over-valuation if an external
+     *         token anomaly ever reduces actual on-chain balance below accountingReserve.
+     */
+    function effectiveReserve(address token) public view returns (uint256) {
+        uint256 actualBal = IERC20(token).balanceOf(address(this));
+        uint256 frozen = totalFrozenClaims[token];
+        if (actualBal <= frozen) return 0;
+        uint256 actualAvail = actualBal - frozen;
+        uint256 accounted = accountingReserve[token];
+        return actualAvail < accounted ? actualAvail : accounted;
+    }
+
+    /**
      * @notice Best-effort static probe for common issuer blacklist/pause selectors on BEP-20 stablecoins.
      */
     function isVaultBlacklisted(address token) external view returns (bool) {
-        // Check isBlackListed(address) (USDT style)
         (bool ok1, bytes memory d1) = token.staticcall(
             abi.encodeWithSignature("isBlackListed(address)", address(this))
         );
         if (ok1 && d1.length >= 32 && abi.decode(d1, (bool))) return true;
 
-        // Check isBlacklisted(address) (USDC style)
         (bool ok2, bytes memory d2) = token.staticcall(
             abi.encodeWithSignature("isBlacklisted(address)", address(this))
         );
         if (ok2 && d2.length >= 32 && abi.decode(d2, (bool))) return true;
 
-        // Check paused()
         (bool ok3, bytes memory d3) = token.staticcall(abi.encodeWithSignature("paused()"));
         if (ok3 && d3.length >= 32 && abi.decode(d3, (bool))) return true;
 
@@ -191,24 +200,5 @@ contract ReserveVault {
         uint256 bal = IERC20(token).balanceOf(address(this));
         uint256 accounted = accountingReserve[token] + totalFrozenClaims[token];
         return bal > accounted ? bal - accounted : 0;
-    }
-
-    function scheduleMintRedeemMigration(address nextMintRedeem) external onlyTimelock {
-        if (nextMintRedeem == address(0)) revert ZeroAddress();
-        pendingMintRedeem = nextMintRedeem;
-        mintRedeemEffectiveAt = block.timestamp + MIN_MIGRATION_DELAY;
-        emit MintRedeemMigrationScheduled(nextMintRedeem, mintRedeemEffectiveAt);
-    }
-
-    function executeMintRedeemMigration() external onlyTimelock {
-        if (pendingMintRedeem == address(0)) revert NoPendingMigration();
-        if (block.timestamp < mintRedeemEffectiveAt) {
-            revert MigrationDelayNotElapsed(mintRedeemEffectiveAt);
-        }
-        address prev = mintRedeem;
-        mintRedeem = pendingMintRedeem;
-        pendingMintRedeem = address(0);
-        mintRedeemEffectiveAt = 0;
-        emit MintRedeemMigrationExecuted(prev, mintRedeem);
     }
 }

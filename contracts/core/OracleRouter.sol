@@ -8,21 +8,26 @@ import {AggregatorV3Interface, IOracleRouter} from "../interfaces/IBlockNexa.sol
  * @notice Dual-feed fail-closed oracle router for BNUSD collaterals.
  *         - Supports per-feed maxStaleness (e.g., 86700s USDT / 1200s USDC on BSC Mainnet).
  *         - Enforces <= 30 bps (0.3%) max cross-oracle deviation when secondary feed is configured.
- *         - Soft depeg band: [0.995e18, 1.005e18] (halts new mints outside band).
- *         - Zero DEX spot pricing (flash-loan immune).
+ *         - Enforces sanity check at configuration time (0.95e18 <= price18 <= 1.05e18 & fresh)
+ *           so governance can never wire a bogus/zero oracle.
+ *         - Supports lockFeedPermanently(collateral) so verified Mainnet Chainlink + Pyth feeds
+ *           can be permanently locked against future governance modification.
  */
 contract OracleRouter is IOracleRouter {
     uint256 public constant SOFT_PEG_MIN = 0.995e18;
     uint256 public constant SOFT_PEG_MAX = 1.005e18;
+    uint256 public constant CONFIG_SANITY_MIN = 0.95e18;
+    uint256 public constant CONFIG_SANITY_MAX = 1.05e18;
     uint256 public constant MAX_DEVIATION_BPS = 30; // 0.30%
     uint256 public constant BPS_DENOM = 10_000;
 
     struct FeedConfig {
         address primaryFeed;
-        address secondaryFeed; // Optional on testnet; Pyth/secondary Aggregator on mainnet
+        address secondaryFeed;
         uint32 maxStalenessPrimary;
         uint32 maxStalenessSecondary;
         bool configured;
+        bool permanentlyLocked;
     }
 
     address public immutable timelock;
@@ -31,6 +36,9 @@ contract OracleRouter is IOracleRouter {
     error OnlyTimelock(address caller);
     error ZeroAddress();
     error InvalidStaleness();
+    error FeedPermanentlyLocked(address collateral);
+    error InvalidInitialFeedPrice(address feed, uint256 price18);
+    error FeedNotConfigured(address collateral);
 
     event FeedConfigured(
         address indexed collateral,
@@ -39,6 +47,7 @@ contract OracleRouter is IOracleRouter {
         uint32 maxStalenessPrimary,
         uint32 maxStalenessSecondary
     );
+    event FeedLockedPermanently(address indexed collateral);
 
     modifier onlyTimelock() {
         if (msg.sender != timelock) revert OnlyTimelock(msg.sender);
@@ -58,15 +67,29 @@ contract OracleRouter is IOracleRouter {
         uint32 maxStalenessSecondary
     ) external onlyTimelock {
         if (collateral == address(0) || primaryFeed == address(0)) revert ZeroAddress();
+        if (feeds[collateral].permanentlyLocked) revert FeedPermanentlyLocked(collateral);
         if (maxStalenessPrimary == 0) revert InvalidStaleness();
         if (secondaryFeed != address(0) && maxStalenessSecondary == 0) revert InvalidStaleness();
+
+        // Live sanity check: prevent governance from wiring a dead or manipulated oracle
+        (uint256 p1, bool ok1) = _readFeed18(primaryFeed, maxStalenessPrimary);
+        if (!ok1 || p1 < CONFIG_SANITY_MIN || p1 > CONFIG_SANITY_MAX) {
+            revert InvalidInitialFeedPrice(primaryFeed, p1);
+        }
+        if (secondaryFeed != address(0)) {
+            (uint256 p2, bool ok2) = _readFeed18(secondaryFeed, maxStalenessSecondary);
+            if (!ok2 || p2 < CONFIG_SANITY_MIN || p2 > CONFIG_SANITY_MAX) {
+                revert InvalidInitialFeedPrice(secondaryFeed, p2);
+            }
+        }
 
         feeds[collateral] = FeedConfig({
             primaryFeed: primaryFeed,
             secondaryFeed: secondaryFeed,
             maxStalenessPrimary: maxStalenessPrimary,
             maxStalenessSecondary: maxStalenessSecondary,
-            configured: true
+            configured: true,
+            permanentlyLocked: false
         });
 
         emit FeedConfigured(
@@ -76,6 +99,17 @@ contract OracleRouter is IOracleRouter {
             maxStalenessPrimary,
             maxStalenessSecondary
         );
+    }
+
+    /**
+     * @notice Irrevocably locks a collateral's oracle feed configuration so not even governance
+     *         can ever alter it afterward.
+     */
+    function lockFeedPermanently(address collateral) external onlyTimelock {
+        FeedConfig storage cfg = feeds[collateral];
+        if (!cfg.configured) revert FeedNotConfigured(collateral);
+        cfg.permanentlyLocked = true;
+        emit FeedLockedPermanently(collateral);
     }
 
     function getSafePrice(

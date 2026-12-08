@@ -123,11 +123,8 @@ describe("BlockNexa / BNUSD Strictly Non-Custodial Phase 1 Protocol", function (
     await timelock.connect(multisig).initializePQGuard(await pqGuard.getAddress());
 
     const forwarder = await (await ethers.getContractFactory("RelayerForwarder")).deploy(await timelock.getAddress());
-    const bnusd = await (await ethers.getContractFactory("BNUSD")).deploy(
-      await timelock.getAddress(),
-      await forwarder.getAddress()
-    );
-    const vault = await (await ethers.getContractFactory("ReserveVault")).deploy(await timelock.getAddress());
+    const bnusd = await (await ethers.getContractFactory("BNUSD")).deploy(await forwarder.getAddress());
+    const vault = await (await ethers.getContractFactory("ReserveVault")).deploy();
     const oracleRouter = await (await ethers.getContractFactory("OracleRouter")).deploy(await timelock.getAddress());
 
     const mintRedeem = await (await ethers.getContractFactory("MintRedeem")).deploy(
@@ -140,19 +137,9 @@ describe("BlockNexa / BNUSD Strictly Non-Custodial Phase 1 Protocol", function (
       await forwarder.getAddress()
     );
 
-    // Initialize MintRedeem on BNUSD & ReserveVault via Timelock
-    await execViaTimelock(
-      timelock,
-      multisig,
-      await bnusd.getAddress(),
-      bnusd.interface.encodeFunctionData("initializeMintRedeem", [await mintRedeem.getAddress()])
-    );
-    await execViaTimelock(
-      timelock,
-      multisig,
-      await vault.getAddress(),
-      vault.interface.encodeFunctionData("initializeMintRedeem", [await mintRedeem.getAddress()])
-    );
+    // One-time permanent binding of MintRedeem on BNUSD & ReserveVault (zero migration backdoor!)
+    await bnusd.initializeMintRedeem(await mintRedeem.getAddress());
+    await vault.initializeMintRedeem(await mintRedeem.getAddress());
 
     // Deploy 18-dec USDT, 6-dec USDC, and Chainlink MockV3Aggregators
     const usdt = await (await ethers.getContractFactory("MockERC20")).deploy("Tether USD", "USDT", 18);
@@ -160,43 +147,42 @@ describe("BlockNexa / BNUSD Strictly Non-Custodial Phase 1 Protocol", function (
     const usdtFeed = await (await ethers.getContractFactory("MockV3Aggregator")).deploy(8, 100000000);
     const usdcFeed = await (await ethers.getContractFactory("MockV3Aggregator")).deploy(8, 100000000);
 
-    // Configure Oracles & Add Collaterals via Timelock
-    await execViaTimelock(
-      timelock,
-      multisig,
-      await oracleRouter.getAddress(),
-      oracleRouter.interface.encodeFunctionData("setFeedConfig", [
-        await usdt.getAddress(),
-        await usdtFeed.getAddress(),
-        ethers.ZeroAddress,
-        86700,
-        0,
-      ])
-    );
-    await execViaTimelock(
-      timelock,
-      multisig,
-      await oracleRouter.getAddress(),
-      oracleRouter.interface.encodeFunctionData("setFeedConfig", [
-        await usdc.getAddress(),
-        await usdcFeed.getAddress(),
-        ethers.ZeroAddress,
-        1200,
-        0,
-      ])
-    );
-    await execViaTimelock(
-      timelock,
-      multisig,
-      await mintRedeem.getAddress(),
-      mintRedeem.interface.encodeFunctionData("addCollateral", [await usdt.getAddress(), 10000])
-    );
-    await execViaTimelock(
-      timelock,
-      multisig,
-      await mintRedeem.getAddress(),
-      mintRedeem.interface.encodeFunctionData("addCollateral", [await usdc.getAddress(), 10000])
-    );
+    // Configure Oracles & Add Collaterals via Timelock (keep mock feeds fresh during timelock jumps)
+    await usdtFeed.updateAnswer(100000000);
+    await usdcFeed.updateAnswer(100000000);
+    const setUsdtFeedData = oracleRouter.interface.encodeFunctionData("setFeedConfig", [
+      await usdt.getAddress(),
+      await usdtFeed.getAddress(),
+      ethers.ZeroAddress,
+      86700,
+      0,
+    ]);
+    const setUsdcFeedData = oracleRouter.interface.encodeFunctionData("setFeedConfig", [
+      await usdc.getAddress(),
+      await usdcFeed.getAddress(),
+      ethers.ZeroAddress,
+      1200,
+      0,
+    ]);
+    const addUsdtData = mintRedeem.interface.encodeFunctionData("addCollateral", [await usdt.getAddress(), 10000]);
+    const addUsdcData = mintRedeem.interface.encodeFunctionData("addCollateral", [await usdc.getAddress(), 10000]);
+
+    const salt1 = ethers.keccak256(ethers.toUtf8Bytes("init-1"));
+    const salt2 = ethers.keccak256(ethers.toUtf8Bytes("init-2"));
+    const salt3 = ethers.keccak256(ethers.toUtf8Bytes("init-3"));
+    const salt4 = ethers.keccak256(ethers.toUtf8Bytes("init-4"));
+    const d48 = 48 * 3600;
+    await timelock.connect(multisig).schedule(await oracleRouter.getAddress(), 0, setUsdtFeedData, salt1, d48);
+    await timelock.connect(multisig).schedule(await oracleRouter.getAddress(), 0, setUsdcFeedData, salt2, d48);
+    await timelock.connect(multisig).schedule(await mintRedeem.getAddress(), 0, addUsdtData, salt3, d48);
+    await timelock.connect(multisig).schedule(await mintRedeem.getAddress(), 0, addUsdcData, salt4, d48);
+    await time.increase(d48 + 1);
+    await usdtFeed.updateAnswer(100000000);
+    await usdcFeed.updateAnswer(100000000);
+    await timelock.connect(multisig).execute(await oracleRouter.getAddress(), 0, setUsdtFeedData, salt1);
+    await timelock.connect(multisig).execute(await oracleRouter.getAddress(), 0, setUsdcFeedData, salt2);
+    await timelock.connect(multisig).execute(await mintRedeem.getAddress(), 0, addUsdtData, salt3);
+    await timelock.connect(multisig).execute(await mintRedeem.getAddress(), 0, addUsdcData, salt4);
 
     // Deploy Escrow, ArbitratorRegistry, and MockZkTlsVerifier
     const zkTls = await (await ethers.getContractFactory("MockZkTlsVerifier")).deploy();
@@ -651,5 +637,53 @@ describe("BlockNexa / BNUSD Strictly Non-Custodial Phase 1 Protocol", function (
 
     expect(await mintRedeem.mintFeeBps()).to.equal(10n);
     expect(await mintRedeem.redeemFeeBps()).to.equal(10n);
+  });
+
+  it("8. Proves permanent MintRedeem immutability (zero migration backdoor) & permanent OracleRouter feed lock", async function () {
+    const { multisig, timelock, bnusd, vault, oracleRouter, usdt, usdtFeed, alice } = await deployFixture();
+
+    // 1. Re-initializing MintRedeem on BNUSD or ReserveVault is permanently impossible
+    await expect(bnusd.initializeMintRedeem(alice.address)).to.be.revertedWithCustomError(bnusd, "AlreadyInitialized");
+    await expect(vault.initializeMintRedeem(alice.address)).to.be.revertedWithCustomError(vault, "AlreadyInitialized");
+
+    // 2. OracleRouter rejects bogus/manipulated initial feed ($0.50) even via Timelock
+    const bogusFeed = await (await ethers.getContractFactory("MockV3Aggregator")).deploy(8, 50000000);
+    const badFeedData = oracleRouter.interface.encodeFunctionData("setFeedConfig", [
+      await usdt.getAddress(),
+      await bogusFeed.getAddress(),
+      ethers.ZeroAddress,
+      86700,
+      0,
+    ]);
+    const saltBad = ethers.keccak256(ethers.toUtf8Bytes("bad-feed"));
+    await timelock.connect(multisig).schedule(await oracleRouter.getAddress(), 0, badFeedData, saltBad, 48 * 3600);
+    await time.increase(48 * 3600 + 1);
+    await bogusFeed.updateAnswer(50000000);
+    await expect(
+      timelock.connect(multisig).execute(await oracleRouter.getAddress(), 0, badFeedData, saltBad)
+    ).to.be.revertedWithCustomError(timelock, "ExecutionFailed");
+
+    // 3. Locking a feed permanently prevents ANY future governance replacement
+    await execViaTimelock(
+      timelock,
+      multisig,
+      await oracleRouter.getAddress(),
+      oracleRouter.interface.encodeFunctionData("lockFeedPermanently", [await usdt.getAddress()])
+    );
+    await usdtFeed.updateAnswer(100000000);
+    const replaceData = oracleRouter.interface.encodeFunctionData("setFeedConfig", [
+      await usdt.getAddress(),
+      await usdtFeed.getAddress(),
+      ethers.ZeroAddress,
+      86700,
+      0,
+    ]);
+    const saltReplace = ethers.keccak256(ethers.toUtf8Bytes("replace-locked"));
+    await timelock.connect(multisig).schedule(await oracleRouter.getAddress(), 0, replaceData, saltReplace, 48 * 3600);
+    await time.increase(48 * 3600 + 1);
+    await usdtFeed.updateAnswer(100000000);
+    await expect(
+      timelock.connect(multisig).execute(await oracleRouter.getAddress(), 0, replaceData, saltReplace)
+    ).to.be.revertedWithCustomError(timelock, "ExecutionFailed");
   });
 });

@@ -15,6 +15,7 @@ contract MockERC20 is ERC20 {
     mapping(address => bool) public isBlackListed;
 
     constructor(string memory name_, string memory symbol_, uint8 decimals_) ERC20(name_, symbol_) {
+        require(block.chainid != 56, "MockERC20: MAINNET_FORBIDDEN");
         _customDecimals = decimals_;
     }
 

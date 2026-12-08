@@ -5,13 +5,21 @@ import {IZkTlsVerifier, ProofPaymentStatus, VerifiedPaymentClaim} from "../inter
 
 /**
  * @title MockZkTlsVerifier
- * @notice Phase 1 / Testnet verifier stub matching the exact Phase 2 IZkTlsVerifier interface.
- *         Decodes ABI-encoded (bool valid, VerifiedPaymentClaim claim) for deterministic testing.
+ * @notice TESTNET / LOCAL ONLY verifier stub matching the Phase 2 IZkTlsVerifier interface.
+ *         Hard-blocked on BSC Mainnet (Chain ID 56) so it can NEVER be deployed or called in production.
  */
 contract MockZkTlsVerifier is IZkTlsVerifier {
+    uint256 private constant BSC_MAINNET_CHAIN_ID = 56;
+    error MainnetForbidden();
+
+    constructor() {
+        if (block.chainid == BSC_MAINNET_CHAIN_ID) revert MainnetForbidden();
+    }
+
     function verifyPaymentProof(
         bytes calldata proof
-    ) external pure override returns (bool valid, VerifiedPaymentClaim memory claim) {
+    ) external view override returns (bool valid, VerifiedPaymentClaim memory claim) {
+        if (block.chainid == BSC_MAINNET_CHAIN_ID) revert MainnetForbidden();
         (valid, claim) = abi.decode(proof, (bool, VerifiedPaymentClaim));
     }
 }

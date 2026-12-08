@@ -9,95 +9,52 @@ import {ERC2771Context} from "@openzeppelin/contracts/metatx/ERC2771Context.sol"
 
 /**
  * @title BNUSD
- * @notice Strictly non-custodial, immutable BEP-20 stablecoin starting at 0 supply.
- *         Zero founder minting, zero blacklist/freeze backdoors, zero tax-withholding hooks.
- *         Only the active MintRedeem engine can mint (strictly backed 1:1 by ReserveVault).
- *         Engine migration requires TimelockGovernance + mandatory 7-day public opt-out delay.
+ * @notice Strictly non-custodial, permanently immutable BEP-20 stablecoin starting at 0 supply.
+ *         - ZERO founder minting, ZERO blacklist/freeze backdoors, ZERO tax-withholding hooks.
+ *         - ZERO engine migration / governance replacement backdoor: once initializeMintRedeem()
+ *           binds the active MintRedeem contract during deployment, mintRedeem is PERMANENTLY
+ *           immutable forever. Not even governance or multisig can ever swap it.
  */
 contract BNUSD is ERC20, ERC20Burnable, ERC20Permit, ERC2771Context {
-    uint256 public constant MIN_MIGRATION_DELAY = 7 days;
-
-    address public immutable timelock;
+    address public immutable initializer;
     address public mintRedeem;
-    address public pendingMintRedeem;
-    uint256 public mintRedeemEffectiveAt;
 
     error OnlyMintRedeem(address caller);
-    error OnlyTimelock(address caller);
+    error OnlyInitializer(address caller);
     error ZeroAddress();
     error AlreadyInitialized();
-    error NoPendingMigration();
-    error MigrationDelayNotElapsed(uint256 effectiveAt);
 
-    event MintRedeemInitialized(address indexed mintRedeem);
-    event MintRedeemMigrationScheduled(address indexed nextMintRedeem, uint256 effectiveAt);
-    event MintRedeemMigrationExecuted(address indexed previousMintRedeem, address indexed newMintRedeem);
-    event MintRedeemMigrationCancelled(address indexed cancelledMintRedeem);
+    event MintRedeemPermanentlyBound(address indexed mintRedeem);
 
     modifier onlyMintRedeem() {
         if (msg.sender != mintRedeem) revert OnlyMintRedeem(msg.sender);
         _;
     }
 
-    modifier onlyTimelock() {
-        if (msg.sender != timelock) revert OnlyTimelock(msg.sender);
-        _;
-    }
-
     constructor(
-        address timelock_,
         address trustedForwarder_
     ) ERC20("BlockNexa USD", "BNUSD") ERC20Permit("BlockNexa USD") ERC2771Context(trustedForwarder_) {
-        if (timelock_ == address(0)) revert ZeroAddress();
-        timelock = timelock_;
+        initializer = msg.sender;
         // Initial supply is strictly 0.
     }
 
     /**
-     * @notice One-time binding to the initial MintRedeem engine during deployment.
+     * @notice One-time permanent binding to the MintRedeem engine during deployment.
+     *         Cannot be called more than once; mintRedeem can NEVER be changed afterward.
      */
-    function initializeMintRedeem(address initialMintRedeem) external onlyTimelock {
+    function initializeMintRedeem(address initialMintRedeem) external {
+        if (msg.sender != initializer) revert OnlyInitializer(msg.sender);
         if (mintRedeem != address(0)) revert AlreadyInitialized();
         if (initialMintRedeem == address(0)) revert ZeroAddress();
         mintRedeem = initialMintRedeem;
-        emit MintRedeemInitialized(initialMintRedeem);
+        emit MintRedeemPermanentlyBound(initialMintRedeem);
     }
 
     /**
-     * @notice Mints BNUSD strictly when called by the active MintRedeem contract.
+     * @notice Mints BNUSD strictly when called by the permanently bound MintRedeem contract.
      */
     function mint(address to, uint256 amount) external onlyMintRedeem {
         _mint(to, amount);
-    }
-
-    /**
-     * @notice Schedules a MintRedeem engine replacement with a mandatory 7-day public exit window.
-     */
-    function scheduleMintRedeemMigration(address nextMintRedeem) external onlyTimelock {
-        if (nextMintRedeem == address(0)) revert ZeroAddress();
-        pendingMintRedeem = nextMintRedeem;
-        mintRedeemEffectiveAt = block.timestamp + MIN_MIGRATION_DELAY;
-        emit MintRedeemMigrationScheduled(nextMintRedeem, mintRedeemEffectiveAt);
-    }
-
-    function executeMintRedeemMigration() external onlyTimelock {
-        if (pendingMintRedeem == address(0)) revert NoPendingMigration();
-        if (block.timestamp < mintRedeemEffectiveAt) {
-            revert MigrationDelayNotElapsed(mintRedeemEffectiveAt);
-        }
-        address prev = mintRedeem;
-        mintRedeem = pendingMintRedeem;
-        pendingMintRedeem = address(0);
-        mintRedeemEffectiveAt = 0;
-        emit MintRedeemMigrationExecuted(prev, mintRedeem);
-    }
-
-    function cancelMintRedeemMigration() external onlyTimelock {
-        if (pendingMintRedeem == address(0)) revert NoPendingMigration();
-        address cancelled = pendingMintRedeem;
-        pendingMintRedeem = address(0);
-        mintRedeemEffectiveAt = 0;
-        emit MintRedeemMigrationCancelled(cancelled);
     }
 
     // --- ERC2771Context Overrides ---

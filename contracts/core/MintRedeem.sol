@@ -356,7 +356,7 @@ contract MintRedeem is ReentrancyGuardTransient, ERC2771Context {
         uint256 len = collateralList.length;
         for (uint256 i = 0; i < len; i++) {
             address token = collateralList[i];
-            uint256 res = vault.accountingReserve(token);
+            uint256 res = vault.effectiveReserve(token);
             if (res == 0) continue;
 
             uint256 grossOut = Math.mulDiv(res, bnusdIn, supplyBeforeBurn, Math.Rounding.Floor);
@@ -388,7 +388,7 @@ contract MintRedeem is ReentrancyGuardTransient, ERC2771Context {
         uint256 len = collateralList.length;
         for (uint256 i = 0; i < len; i++) {
             address token = collateralList[i];
-            uint256 res = vault.accountingReserve(token);
+            uint256 res = vault.effectiveReserve(token);
             if (res == 0) continue;
             if (collaterals[token].frozenLatched || vault.isVaultBlacklisted(token)) continue;
 
@@ -408,7 +408,7 @@ contract MintRedeem is ReentrancyGuardTransient, ERC2771Context {
         uint256 len = collateralList.length;
         for (uint256 i = 0; i < len; i++) {
             address token = collateralList[i];
-            if (vault.accountingReserve(token) == 0) continue;
+            if (vault.effectiveReserve(token) == 0) continue;
             if (collaterals[token].frozenLatched || vault.isVaultBlacklisted(token)) return true;
 
             (uint256 price18, bool isHealthy,) = oracleRouter.getSafePrice(token);
@@ -454,14 +454,14 @@ contract MintRedeem is ReentrancyGuardTransient, ERC2771Context {
         uint256 activeAssets;
         uint256 len = collateralList.length;
         for (uint256 i = 0; i < len; i++) {
-            if (vault.accountingReserve(collateralList[i]) > 0) activeAssets++;
+            if (vault.effectiveReserve(collateralList[i]) > 0) activeAssets++;
         }
         if (activeAssets < 2) return;
 
         (uint256 price18,,) = oracleRouter.getSafePrice(collateral);
         uint256 scale = 10 ** (18 - collaterals[collateral].decimals);
         uint256 assetVal = Math.mulDiv(
-            vault.accountingReserve(collateral) * scale,
+            vault.effectiveReserve(collateral) * scale,
             price18,
             1e18,
             Math.Rounding.Floor

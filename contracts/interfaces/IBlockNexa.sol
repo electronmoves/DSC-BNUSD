@@ -35,6 +35,7 @@ interface IBNUSD {
 
 interface IReserveVault {
     function accountingReserve(address token) external view returns (uint256);
+    function effectiveReserve(address token) external view returns (uint256);
     function isProtectedCollateral(address token) external view returns (bool);
     function frozenClaims(address user, address token) external view returns (uint256);
     function totalFrozenClaims(address token) external view returns (uint256);

@@ -15,6 +15,7 @@ contract MockV3Aggregator is AggregatorV3Interface {
     uint256 private _updatedAt;
 
     constructor(uint8 decimals_, int256 initialAnswer) {
+        require(block.chainid != 56, "MockV3Aggregator: MAINNET_FORBIDDEN");
         decimals = decimals_;
         _roundId = 1;
         _answer = initialAnswer;
