@@ -17,9 +17,9 @@ The BNUSD stablecoin layer enforces two primary protocol invariants from `PROJEC
 2. **Zero-Privilege Custody Invariant:**
    No EOA, multisig, governance timelock, or `blocknexa.in` backend service can ever call `BNUSD.mint()`, `BNUSD.burnFrom()`, `ReserveVault.deposit()`, or `ReserveVault.release()`. Exclusively `MintRedeem.sol` holds that authority.
 3. **Immutability & Upgrade Boundaries:**
-   - **`BNUSD.sol`**: Immutable BEP-20 ledger (`0` initial supply). `mintRedeem` address is either `immutable` at construction or subject to a `>= 7 days` (`7d`) `TimelockGovernance` migration protected by `PQGuard.sol` (`WOTS+` Merkle veto), giving every user a guaranteed 7-day opt-out redemption window before any `MintRedeem` replacement activates.
+   - **`BNUSD.sol`**: Permanently immutable BEP-20 ledger (`0` initial supply). `mintRedeem` is bound **once** at deployment via `initializeMintRedeem()` and can **never** be replaced by governance, multisig, or `PQGuard` (zero engine-migration backdoor).
    - **`ReserveVault.sol`**: Immutable custody contract. Zero proxy, zero `delegatecall`, and zero admin `withdraw()` or `sweep()` for any token with `isProtectedCollateral[token] == true`.
-   - **`MintRedeem.sol`**: Non-upgradeable engine; only replaceable via the `7d` timelocked migration process.
+   - **`MintRedeem.sol`**: Non-upgradeable, permanently bound engine (future protocol versions deploy independently with voluntary user opt-in via V1 redeem → V2 mint).
    - **`OracleRouter.sol`**: `48h` timelocked feed bindings and staleness parameters; `72h` timelocked collateral onboarding.
    - **`PauseGuardian` (2-of-3 Hardware Multisig)**: May trigger an emergency pause **exclusively on `mint()`** (and `P2PEscrow` new order creation). `PauseGuardian` **CANNOT** pause `redeem()` or `redeemBasket()` — user exit is permanently uncensorable.
 
@@ -47,7 +47,7 @@ The BNUSD stablecoin layer enforces two primary protocol invariants from `PROJEC
   - Genesis supply: `totalSupply() == 0` (constructor performs zero `_mint` calls).
 - **Access Control & Migration Boundary:**
   - `mintRedeem` (address): set at construction (`address _mintRedeem`, `address _trustedForwarder`, `address _timelockGovernance`).
-  - `pendingMintRedeem` + `mintRedeemEffectiveAt`: optional `>= 7 days` (`MIN_MIGRATION_DELAY = 7 days`) timelocked transition callable **only** by `TimelockGovernance.sol` (which itself requires 3-of-5 Multisig + `PQGuard` WOTS+ authorization).
+  - `mintRedeem` + `initializer`: bound **once** at deployment via `initializeMintRedeem(address)` and permanently immutable afterward — zero `scheduleMintRedeemMigration()` or `executeMintRedeemMigration()` functions exist.
   - **Zero founder/admin minting path:** No `owner`, `MINTER_ROLE` EOA, or backend signer exists.
 
 ```solidity
@@ -75,9 +75,9 @@ interface IBNUSD /* is IERC20, IERC20Metadata, IERC20Permit */ {
     function mint(address to, uint256 amount) external;
     function burnFrom(address from, uint256 amount) external;
 
-    // --- 7-Day Timelocked Engine Migration (modifier: onlyGovernance) ---
-    function scheduleMintRedeemMigration(address nextEngine) external;
-    function executeMintRedeemMigration() external;
+    // --- One-Time Permanent Engine Binding (modifier: onlyInitializer, callable once) ---
+    function initializeMintRedeem(address initialMintRedeem) external;
+    // Note: Engine migration functions are intentionally omitted so governance can never swap MintRedeem.
 }
 ```
 
@@ -104,7 +104,7 @@ interface IBNUSD /* is IERC20, IERC20Metadata, IERC20Permit */ {
 `ReserveVault.sol` is an **immutable, non-upgradeable custody contract** whose sole purpose is holding verified collateral BEP-20 tokens (`USDT`, `USDC`, and timelocked future approved collaterals) and tracking exact protocol-owned reserves.
 
 - **Core Storage Layout:**
-  - `address public immutable mintRedeem;` (or synchronized strictly via `BNUSD.mintRedeem()` — immutable vault binding preferred, where `ReserveVault` reads `IBNUSD(bnusd).mintRedeem()` so vault and token share the exact `7d` migration boundary without separate admin custody keys).
+  - `address public mintRedeem;` — bound **once** at deployment via `initializeMintRedeem(address)` and permanently immutable forever (zero engine migration or admin custody keys), paired with `effectiveReserve(token)` reconciling `accountingReserve` against actual `IERC20(token).balanceOf(address(this))`.
   - `mapping(address => uint256) public accountingReserve;` — canonical ledger of protocol-backed collateral deposited via `ReserveVault.deposit()`.
   - `mapping(address => uint256) public totalFrozenClaims;` — aggregate earmarked balance across all claimants whose basket redemption leg could not be transferred due to vault or recipient issuer blacklisting.
   - `mapping(address => mapping(address => uint256)) public frozenClaims;` — per-claimant, per-token earmarked balance recoverable via `releaseFrozenClaim()`.
