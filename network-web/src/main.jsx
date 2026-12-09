@@ -1,8 +1,9 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { ZeroAddress, getAddress } from "ethers";
 import * as P from "./protocol.js";
 import "./style.css";
+import { Notice, TransactionPanel, ConfirmDialog, Address, ReserveAudit, FrozenClaims, VaultLedger, BindingEvidence } from "./network-ui.jsx";
 
 const REPO_URL = "https://github.com/electronmoves/DSC-BNUSD";
 
@@ -13,7 +14,8 @@ const ROUTES = [
   ["redeem", "Redeem"],
   ["transfer", "Transfer"],
   ["p2p", "P2P Escrow"],
-  ["reserves", "Reserves"],
+  ["reserves", "Reserves & health"],
+  ["claims", "Frozen claims"],
   ["protocol", "Protocol"],
   ["security", "Security"],
   ["developers", "Developers"],
@@ -52,23 +54,7 @@ function Metric({ label, value, sub }) {
   );
 }
 
-function LinkAddress({ address }) {
-  if (!address) return <span className="muted">Not configured</span>;
-  if (P.IS_LOCAL) return <span className="mono">{P.shortAddress(address)}</span>;
-  return (
-    <a className="mono" href={`${P.EXPLORER}/address/${address}`} target="_blank" rel="noreferrer">
-      {P.shortAddress(address)} ↗
-    </a>
-  );
-}
-
-function Notice({ children, kind = "info" }) {
-  return (
-    <div className={"notice " + kind} role="status">
-      {children}
-    </div>
-  );
-}
+function LinkAddress({ address }) { return <Address address={address} />; }
 
 function PageTitle({ eyebrow, title, sub }) {
   return (
@@ -96,6 +82,8 @@ function App() {
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
   const [status, setStatus] = useState("");
+  const [phase, setPhase] = useState("info");
+  const runLock = useRef(false);
   const [busy, setBusy] = useState(false);
   const [hash, setHash] = useState("");
   const [tick, setTick] = useState(0);
@@ -171,7 +159,7 @@ function App() {
       setChain(BigInt(await P.injected().request({ method: "eth_chainId" })));
       setStatus("");
     } catch (e) {
-      setStatus(P.displayError(e));
+      setPhase("error"); setStatus(P.displayError(e));
     }
   }
 
@@ -180,40 +168,42 @@ function App() {
       await P.switchTargetChain();
       setChain(BigInt(await P.injected().request({ method: "eth_chainId" })));
     } catch (e) {
-      setStatus(P.displayError(e));
+      setPhase("error"); setStatus(P.displayError(e));
     }
   }
 
   async function addToken() {
     try {
       await P.watchBnusdAsset(data?.symbol || "BNUSD");
-      setStatus("Token watch request sent to your wallet.");
+      setPhase("info"); setStatus("Token import request sent. Verify the address and network in your wallet.");
     } catch (e) {
-      setStatus(P.displayError(e));
+      setPhase("error"); setStatus(P.displayError(e));
     }
   }
 
   async function run(task) {
-    if (busy) return;
-    setBusy(true);
-    setHash("");
+    if (runLock.current) return;
+    runLock.current = true;
+    setBusy(true); setHash(""); setPhase("pending");
+    setStatus("Checking network, wallet and transaction prerequisites.");
     try {
-      if (!account) throw Error("Connect a wallet first.");
-      if (!data) throw Error("Verified deployment data unavailable.");
-      const tx = await task(setStatus);
-      setHash(tx || "");
-      setStatus(`Transaction confirmed on ${P.NETWORK_LABEL}.`);
+      if (!account || chain !== P.CHAIN_ID) throw Error("Connect the wallet on the supported development network first.");
+      if (!data || !equal(data.account, account)) throw Error("Refresh the connected wallet snapshot first.");
+      const tx = await task(message => {setStatus(message); setPhase("pending");const submitted=String(message).match(/^Submitted: (0x[0-9a-f]{64})$/i);if(submitted)setHash(submitted[1]);});
+      if(typeof tx!=="string"||!/^0x[0-9a-f]{64}$/i.test(tx))throw Error("No confirmed transaction hash returned. Inspect your wallet before retrying.");
+      setHash(tx); setPhase("success");
+      setStatus("Receipt confirmed. Inspect transaction events to verify the actual asset transfers or claims.");
       refresh();
     } catch (e) {
-      setStatus(P.displayError(e));
-    } finally {
-      setBusy(false);
-    }
+      setPhase("error"); setStatus(P.displayError(e));
+    } finally { runLock.current = false; setBusy(false); }
   }
 
-  const blocked = busy || !account || chain !== P.CHAIN_ID || !data;
-  const ratio = data && data.supply > 0n ? P.pretty((data.value * 10000n) / data.supply, 2, 2) + "%" : "—";
-  const sharedProps = { data, account, blocked, run, refresh, addToken };
+  const current = data && ((!account && !data.account) || equal(account, data.account)) ? data : null;
+  const blocked = busy || !account || chain !== P.CHAIN_ID || !current;
+  const claimCount = current?.assets.filter(a => a.userFrozenClaim > 0n).length || 0;
+  const ratio = current && current.supply > 0n ? P.pretty((current.value * 10000n) / current.supply, 2, 2) + "%" : "—";
+  const sharedProps = { data: current, account, blocked, run, refresh, addToken };
 
   return (
     <div className="shell">
@@ -249,13 +239,13 @@ function App() {
             {ROUTES.map(([r, label], i) => (
               <a key={r} href={"#" + r} className={r === route ? "active" : ""}>
                 <span className="nav-index">{String(i + 1).padStart(2, "0")}</span>
-                {label}
+                {label}{r === "claims" && claimCount > 0 && <span className="claim-count">{claimCount}</span>}
               </a>
             ))}
           </nav>
           <div className="sidebar-foot">
             <b>Strictly Non-Custodial</b>
-            <p>Zero login, zero platform custody, zero fiat rails or tax hooks. Verify every rule on-chain.</p>
+            <p>Independent wallet interface. Simulated P2P only. Verify contract state and remaining authority.</p>
             <a href={REPO_URL} target="_blank" rel="noreferrer">
               Open-source contracts ↗
             </a>
@@ -272,7 +262,7 @@ function App() {
 
           <Notice kind="warn">
             <b>Testnet / Development Environment.</b> Never send mainnet assets or real UPI payments. All
-            contract test mocks are hard-blocked on BSC Mainnet (Chain ID 56).
+            configured application networks are limited to BSC Testnet and local Hardhat.
           </Notice>
 
           {account && chain !== P.CHAIN_ID && (
@@ -290,25 +280,17 @@ function App() {
             </Notice>
           )}
 
-          {status && (
-            <Notice>
-              {status}{" "}
-              {hash && !P.IS_LOCAL && (
-                <a href={`${P.EXPLORER}/tx/${hash}`} target="_blank" rel="noreferrer">
-                  View transaction ↗
-                </a>
-              )}
-              {hash && P.IS_LOCAL && <code className="mono">{hash}</code>}
-            </Notice>
-          )}
+          <TransactionPanel message={status} phase={phase} hash={hash} busy={busy} onClose={() => {setStatus("");setHash("");}} />
+          {claimCount>0 && route!=="claims" && <Notice kind="warn">{claimCount} collateral claim(s) recorded for this wallet. <a href="#claims">Open recovery →</a></Notice>}
 
-          {route === "overview" && <Overview data={data} account={account} ratio={ratio} addToken={addToken} />}
-          {(route === "mint" || route === "redeem") && <Exchange key={route} mode={route} {...sharedProps} />}
-          {route === "transfer" && <Transfer {...sharedProps} />}
-          {route === "p2p" && <Escrow {...sharedProps} />}
-          {route === "reserves" && <Reserves data={data} ratio={ratio} />}
-          {route === "protocol" && <Protocol data={data} />}
-          {route === "security" && <Security />}
+          {route === "overview" && <Overview data={current} account={account} ratio={ratio} addToken={addToken} />}
+          {(route === "mint" || route === "redeem") && <Exchange key={route+":"+(account||"public")} mode={route} {...sharedProps} />}
+          {route === "transfer" && <Transfer key={account||"public"} {...sharedProps} />}
+          {route === "p2p" && <Escrow key={account||"public"} {...sharedProps} />}
+          {route === "reserves" && <Reserves data={current} ratio={ratio} />}
+          {route === "claims" && <FrozenClaims key={account||"public"} {...sharedProps} />}
+          {route === "protocol" && <Protocol data={current} />}
+          {route === "security" && <><BindingEvidence data={current}/><Security /><VaultLedger data={current}/></>}
           {route === "developers" && <Developers />}
           {route === "docs" && <Docs />}
 
@@ -378,7 +360,7 @@ function Overview({ data, account, ratio, addToken }) {
         <Metric
           label="Liquid solvency ratio"
           value={ratio}
-          sub={data?.supply === 0n ? "Zero supply issued" : data?.basket ? "Basket mode active" : "Healthy peg band"}
+          sub={data?.supply === 0n ? "Zero supply issued" : data?.basket ? "Basket mode active" : "Oracle-reported value; not a guarantee"}
         />
         <Metric
           label="Your wallet balance"
@@ -417,7 +399,7 @@ function Exchange({ mode, data, account, blocked, run, addToken }) {
   const [basket, setBasket] = useState(false);
   const [usePermit, setUsePermit] = useState(true);
   const [accepted, setAccepted] = useState(false);
-  const [cleanTo, setCleanTo] = useState("");
+  const [review, setReview] = useState(false);
 
   const assets = data?.assets || [];
   const asset = assets.find((a) => a.address === selected) || assets[0];
@@ -425,6 +407,7 @@ function Exchange({ mode, data, account, blocked, run, addToken }) {
   const useBasket = redeem && (basket || data?.basket);
   const decimals = redeem ? 18 : asset?.decimals || 18;
   const frozenAssets = assets.filter((a) => a.userFrozenClaim > 0n);
+  const restricted = assets.some(a=>a.blacklisted||a.frozenLatched);
 
   let n = null;
   let quote = null;
@@ -442,6 +425,10 @@ function Exchange({ mode, data, account, blocked, run, addToken }) {
     !asset ||
     !n ||
     !accepted ||
+    (redeem && (n < 1000000000000000n || n > (data.balance ?? 0n))) ||
+    (!redeem && (n > asset.held || quote == null || quote < 1000000000000000n)) ||
+    (redeem && !useBasket && (quote == null || quote <= 0n || quote > asset.effective)) ||
+    (redeem && useBasket && (data.supply===0n || !assets.some(a => {const g=a.effective*n/data.supply; return g>P.ceilFee(g,data.redeemFee);}))) ||
     (!redeem &&
       (data.paused || !asset.enabled || !asset.healthy || asset.depegged || asset.blacklisted || asset.frozenLatched)) ||
     (redeem && !useBasket && (!asset.enabled || !asset.healthy || asset.blacklisted || asset.frozenLatched));
@@ -449,12 +436,26 @@ function Exchange({ mode, data, account, blocked, run, addToken }) {
   async function submit() {
     await run(async (setStatus) => {
       if (!n || !asset || !accepted) throw Error("Review and confirm the transaction details.");
-      const fresh = await P.snapshot(account);
+      const validateQuote = async () => {
+        const fresh = await P.snapshot(account);
+        const f = fresh.assets.find(a=>equal(a.address,asset.address));
+        if(!f || fresh.basket!==data.basket || fresh.paused!==data.paused) throw Error("Protocol mode or collateral changed. Refresh and review.");
+        if(useBasket){
+          if(!fresh.supply || fresh.supply!==data.supply || fresh.redeemFee!==data.redeemFee || fresh.assets.length!==assets.length || fresh.assets.some((a,i)=>!equal(a.address,assets[i].address)||a.effective!==assets[i].effective||a.blacklisted!==assets[i].blacklisted||a.frozenLatched!==assets[i].frozenLatched)) throw Error("Basket quote changed. Refresh and review; any prior approval may remain active.");
+        }else{
+          if(!f.healthy || f.blacklisted || f.frozenLatched || (!redeem&&f.depegged))throw Error("Collateral status changed. Refresh and review.");
+          const q=redeem?P.quoteRedeem(n,f,fresh.redeemFee):P.quoteMint(n,f,fresh.mintFee);
+          if(q!==quote || (redeem&&q>f.effective))throw Error("Quote changed. Refresh and review; any prior approval may remain active.");
+        }
+        return fresh;
+      };
+      const fresh = await validateQuote();
       if (!redeem && fresh.paused) throw Error("Minting is currently paused.");
       if (redeem && fresh.basket && !useBasket) throw Error("Basket mode is now active; review basket redemption.");
 
       if (redeem && usePermit) {
         const permit = await P.signBnusdPermit(account, P.CONFIG.engine, n, setStatus);
+        await validateQuote();
         const { c } = await P.signerContext(account);
         if (useBasket) {
           return P.sendChecked(
@@ -474,6 +475,7 @@ function Exchange({ mode, data, account, blocked, run, addToken }) {
 
       const source = redeem ? P.CONFIG.token : asset.address;
       await P.approveExact(account, source, P.CONFIG.engine, n, setStatus);
+      await validateQuote();
       const { c } = await P.signerContext(account);
       if (redeem) {
         return P.sendChecked(
@@ -487,13 +489,7 @@ function Exchange({ mode, data, account, blocked, run, addToken }) {
     });
   }
 
-  async function claimFrozen(tokenAddr) {
-    await run(async (setStatus) => {
-      const dest = cleanTo.trim() ? P.normalizeAddress(cleanTo) : account;
-      const { c } = await P.signerContext(account);
-      return P.sendChecked(c.engine, "claimFrozenCollateral", [tokenAddr, dest], setStatus);
-    });
-  }
+
 
   return (
     <>
@@ -510,6 +506,7 @@ function Exchange({ mode, data, account, blocked, run, addToken }) {
       <div className="two-col">
         <Card className="form-card">
           <h2>{redeem ? "Burn and redeem" : "Deposit and mint"}</h2>
+          {redeem && restricted && <Notice kind="warn">A restriction is detected. Failed basket transfers may be earmarked; other failures may revert the transaction.</Notice>}
           {redeem && (
             <>
               <label className="check">
@@ -528,7 +525,7 @@ function Exchange({ mode, data, account, blocked, run, addToken }) {
                 <input
                   type="checkbox"
                   checked={usePermit}
-                  onChange={(e) => setUsePermit(e.target.checked)}
+                  onChange={(e) => {setUsePermit(e.target.checked);setAccepted(false);}}
                 />
                 1-Click EIP-2612 Permit (free signature — skips separate approve transaction)
               </label>
@@ -586,7 +583,7 @@ function Exchange({ mode, data, account, blocked, run, addToken }) {
               return (
                 <div className="kv" key={a.address}>
                   <span>{a.label} estimated net share</span>
-                  <b>{P.pretty(net, a.decimals)}</b>
+                  <b title={P.units(net,a.decimals)}>{P.units(net,a.decimals)} {a.blacklisted ? <span className="pill warn">Likely earmarked</span> : a.frozenLatched ? <span className="pill warn">Transfer uncertain</span> : <span className="pill blue">Transfer attempt</span>}</b>
                 </div>
               );
             })}
@@ -596,7 +593,7 @@ function Exchange({ mode, data, account, blocked, run, addToken }) {
             reviewed the estimate, collateral condition, and destination wallet.
           </label>
 
-          <button className="button primary full" disabled={blocked || unavailable} onClick={submit}>
+          <button className="button primary full" disabled={blocked || unavailable} onClick={()=>setReview(true)}>
             {redeem
               ? usePermit
                 ? "Sign Permit & Redeem (1 tx)"
@@ -634,35 +631,13 @@ function Exchange({ mode, data, account, blocked, run, addToken }) {
             deploy. Redemptions can never be paused by <code>PauseGuardian</code>.
           </p>
           <Notice kind="warn">
-            If an issuer blacklists a collateral inside <code>ReserveVault</code>, Basket Mode transfers all
-            healthy assets immediately and earmarks the frozen share in <code>frozenClaims</code> for later
-            recovery.
+            Basket Mode attempts each collateral transfer and may earmark failed legs. Successful redemption is not guaranteed. Quotes can change and the contract has no minimum-output argument.
           </Notice>
         </Card>
       </div>
 
-      {redeem && frozenAssets.length > 0 && (
-        <Card className="form-card">
-          <h2>Claim Earmarked Frozen Collateral</h2>
-          <p>
-            You have earmarked balances recorded from a prior issuer-blacklisted basket redemption. Once the
-            restriction is lifted (or to redirect to a clean wallet), claim them below.
-          </p>
-          <Field label="Optional clean destination wallet (defaults to connected wallet)">
-            <input placeholder="0x…" value={cleanTo} onChange={(e) => setCleanTo(e.target.value)} />
-          </Field>
-          {frozenAssets.map((a) => (
-            <div className="kv" key={a.address}>
-              <span>
-                {a.label} earmarked claim: <b>{P.pretty(a.userFrozenClaim, a.decimals)}</b>
-              </span>
-              <button className="button primary" disabled={blocked} onClick={() => claimFrozen(a.address)}>
-                Claim {a.label}
-              </button>
-            </div>
-          ))}
-        </Card>
-      )}
+      {redeem && frozenAssets.length>0 && <Notice kind="warn">Recorded collateral claims available. <a href="#claims">Go to recovery →</a></Notice>}
+      {review && !blocked && !unavailable && <ConfirmDialog title={redeem?"Review redemption":"Review issuance"} description="This is a development-network transaction. Confirm the exact amount and destination; the wallet will separately request any signature or approval." confirmLabel="Continue to wallet" onCancel={()=>setReview(false)} onConfirm={()=>{setReview(false);submit();}}><div className="kv"><span>Amount</span><b>{P.units(n,decimals)} {redeem?"BNUSD":asset.label}</b></div><div className="kv"><span>Recipient</span><code>{account}</code></div><div className="kv"><span>Network</span><b>{P.NETWORK_LABEL}</b></div><div className="kv"><span>Spender / engine</span><code>{P.CONFIG.engine}</code></div><p className="audit-note">Output is an estimate, not a minimum guarantee. Any permit or approval may remain usable until consumed, revoked or expired.</p></ConfirmDialog>}
     </>
   );
 }
@@ -715,6 +690,7 @@ function Transfer({ account, data, blocked, run }) {
           onClick={() =>
             run(async (setStatus) => {
               const recipient = P.normalizeAddress(to);
+              if(equal(recipient,P.CONFIG.vault))throw Error("Never transfer directly to the ReserveVault.");
               const n = P.amount(value);
               const { c } = await P.signerContext(account);
               return P.sendChecked(c.token, "transfer", [recipient, n], setStatus);
@@ -738,6 +714,7 @@ function Escrow({ account, data, blocked, run, refresh }) {
   const [detailError, setDetailError] = useState("");
   const [reference, setReference] = useState("");
   const [readBusy, setReadBusy] = useState(false);
+  const [releaseReview, setReleaseReview] = useState(null);
 
   useEffect(() => {
     let live = true;
@@ -796,7 +773,8 @@ function Escrow({ account, data, blocked, run, refresh }) {
 
   async function action(method, args = []) {
     await run(async (setStatus) => {
-      const { c } = await P.signerContext(account);
+      const { c, read } = await P.signerContext(account);
+      await P.verifyEscrow(read);
       return P.sendChecked(c.escrow, method, [BigInt(id), ...args], setStatus);
     });
   }
@@ -807,8 +785,11 @@ function Escrow({ account, data, blocked, run, refresh }) {
       const n = P.amount(amount);
       const paise = P.amount(inr, 2);
       if (n > data.maxOrder) throw Error("Amount exceeds the on-chain order cap.");
+      const before = await P.signerContext(account);
+      await P.verifyEscrow(before.read);
       await P.approveExact(account, P.CONFIG.token, P.CONFIG.escrow, n, setStatus);
-      const { c } = await P.signerContext(account);
+      const { c, read } = await P.signerContext(account);
+      await P.verifyEscrow(read);
       return P.sendChecked(c.escrow, "createOrder", [n, paise, P.mockPayee()], setStatus);
     });
   }
@@ -1007,11 +988,7 @@ function Escrow({ account, data, blocked, run, refresh }) {
                 <button
                   className="button primary"
                   disabled={blocked}
-                  onClick={() => {
-                    if (window.confirm("Confirm simulated receipt and release test BNUSD to buyer?")) {
-                      action("sellerRelease");
-                    }
-                  }}
+                  onClick={()=>setReleaseReview({id, account, buyer:order.buyerRecipient, amount:order.amountBnusd})}
                 >
                   Confirm & release BNUSD
                 </button>
@@ -1049,6 +1026,7 @@ function Escrow({ account, data, blocked, run, refresh }) {
           </>
         )}
       </Card>
+      {releaseReview && order && releaseReview.id===id && equal(releaseReview.account,account) && isSeller && [1,2,3].includes(state) && !blocked && <ConfirmDialog title="Release escrowed test BNUSD?" description="Only confirm simulated receipt. This releases escrowed test tokens to the recorded buyer recipient; it is not proof of a real bank payment." confirmLabel="Continue to wallet" onCancel={()=>setReleaseReview(null)} onConfirm={()=>{setReleaseReview(null);action("sellerRelease");}}><div className="kv"><span>Order</span><b>#{releaseReview.id}</b></div><div className="kv"><span>Amount</span><b>{P.units(releaseReview.amount)} BNUSD</b></div><div className="kv"><span>Buyer destination</span><code>{releaseReview.buyer}</code></div></ConfirmDialog>}
     </>
   );
 }
@@ -1072,7 +1050,7 @@ function Reserves({ data, ratio }) {
         <Metric
           label="Redemption mode"
           value={data ? (data.basket ? "Basket Mode" : "Single / Basket") : "—"}
-          sub="Always open (unpausable)"
+          sub="No direct redemption pause in reviewed source"
         />
       </div>
 
@@ -1140,6 +1118,7 @@ function Reserves({ data, ratio }) {
         )}
       </Card>
 
+      <ReserveAudit data={data}/>
       <Notice kind="warn">
         On-chain reserve balances verify smart-contract holdings, not off-chain fiat backing of third-party
         stablecoin issuers (USDT/USDC). <code>effectiveReserve()</code> reconciles accounted reserves against
@@ -1151,11 +1130,11 @@ function Reserves({ data, ratio }) {
 
 function Protocol({ data }) {
   const powers = [
-    ["Replace MintRedeem on BNUSD.sol", "Permanently Removed", "green"],
-    ["Replace MintRedeem on ReserveVault.sol", "Permanently Removed", "green"],
-    ["Mint unbacked BNUSD or sweep ReserveVault", "Permanently Impossible", "green"],
-    ["Directly pause redeem() or redeemBasket()", "Permanently Impossible", "green"],
-    ["Deploy test mocks on BSC Mainnet (Chain ID 56)", "Hard-Blocked in Bytecode", "green"],
+    ["Replace MintRedeem on BNUSD.sol", "Removed in reviewed source", "blue"],
+    ["Replace MintRedeem on ReserveVault.sol", "Removed in reviewed source", "blue"],
+    ["Direct admin mint or vault sweep", "No direct path in reviewed source; collateral and oracle trust remain", "blue"],
+    ["Directly pause redeem() or redeemBasket()", "No direct pause function in reviewed source", "blue"],
+    ["Deploy reviewed mock contracts on BSC Mainnet", "Chain 56 guard in reviewed source", "blue"],
     ["Approve new collateral (addCollateral)", "Exists (TimelockGovernance)", "warn"],
     ["Update unlocked oracle feeds (setFeedConfig)", "Exists until lockFeedPermanently()", "warn"],
     ["Modify protocol fees (hard-capped <= 1%)", "Exists (TimelockGovernance)", "warn"],
@@ -1171,7 +1150,8 @@ function Protocol({ data }) {
       />
 
       <Card>
-        <h2>Verified deployment manifest</h2>
+        <h2>Configured deployment manifest</h2>
+        <Notice kind="warn">Do not send tokens directly to the ReserveVault. Unsolicited transfers do not mint BNUSD.</Notice>
         {Object.entries(P.CONFIG).map(([k, v]) => (
           <div className="kv" key={k}>
             <span>{k}</span>
@@ -1192,6 +1172,7 @@ function Protocol({ data }) {
         </div>
       </Card>
 
+      <BindingEvidence data={data}/>
       <Card>
         <h2>Public Administrative Power Disclosure</h2>
         <div className="table-scroll">
